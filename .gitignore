@@ -1,0 +1,8 @@
+third_party/
+.venv-build/
+build/
+dist/
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
