@@ -1,0 +1,99 @@
+#!/bin/bash
+# Safety Checker - script run by the macOS installer (.pkg), as administrator (root),
+# right after the app has been copied to /Applications.
+#
+#   1. downloads the ClamAV antivirus from its official site (GitHub Cisco-Talos),
+#      checks its SHA-256 fingerprint and installs it silently
+#   2. configures it and schedules automatic virus-list updates
+#   3. adds "Scan with Safety Checker" to the right-click menu of the logged-in user
+#
+# ExifTool and 7-Zip are already built into the app: nothing to install for them.
+# Log: /Library/Logs/SafetyChecker-install.log
+set -u
+T="${SC_TEST_ROOT:-}"        # empty for real; only used by the automatic tests
+LOG="$T/Library/Logs/SafetyChecker-install.log"
+mkdir -p "$(dirname "$LOG")"
+exec >>"$LOG" 2>&1
+echo "=== Safety Checker installation: $(date) ==="
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+APP="$T/Applications/Safety Checker.app"
+CLAM="$T/usr/local/clamav"
+# shellcheck source=/dev/null
+source "$DIR/clamav.env"     # CLAMAV_VERSION, CLAMAV_URL, CLAMAV_SHA256 (set when the installer was built)
+
+# The app was just installed by the administrator: no Gatekeeper warning
+xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
+chmod -R a+rX "$APP"
+
+# --- 1. ClamAV -------------------------------------------------------------------------
+installed=""
+[ -x "$CLAM/bin/clamscan" ] && installed="$("$CLAM/bin/clamscan" --version 2>/dev/null)"
+if [[ "$installed" != *"ClamAV $CLAMAV_VERSION"* ]]; then
+    TMP="$(mktemp -d)"
+    echo "Downloading ClamAV $CLAMAV_VERSION: $CLAMAV_URL"
+    if curl -fL --retry 3 --connect-timeout 30 -o "$TMP/clamav.pkg" "$CLAMAV_URL"; then
+        if echo "$CLAMAV_SHA256  $TMP/clamav.pkg" | shasum -a 256 -c -; then
+            installer -pkg "$TMP/clamav.pkg" -target /
+        else
+            echo "ERROR: wrong ClamAV fingerprint, installation cancelled for safety."
+        fi
+    else
+        echo "ClamAV could not be downloaded (no connection?). Safety Checker works without it."
+    fi
+    rm -rf "$TMP"
+else
+    echo "ClamAV $CLAMAV_VERSION is already installed."
+fi
+
+# --- 2. Configuration and virus-list updates ------------------------------------------
+if [ -x "$CLAM/bin/freshclam" ]; then
+    ETC="$CLAM/etc"
+    mkdir -p "$ETC" "$CLAM/share/clamav"
+    if [ ! -f "$ETC/freshclam.conf" ]; then
+        SAMPLE=""
+        for f in "$ETC/freshclam.conf.sample" "$ETC/freshclam.conf.example"; do
+            if [ -f "$f" ]; then SAMPLE="$f"; break; fi
+        done
+        if [ -n "$SAMPLE" ]; then
+            sed -e 's/^Example/#Example/' "$SAMPLE" > "$ETC/freshclam.conf"
+        else
+            echo "DatabaseMirror database.clamav.net" > "$ETC/freshclam.conf"
+        fi
+        # no "clamav" account on macOS: the update runs as root
+        echo "DatabaseOwner root" >> "$ETC/freshclam.conf"
+    fi
+
+    PLIST="$T/Library/LaunchDaemons/org.safetychecker.freshclam.plist"
+    mkdir -p "$(dirname "$PLIST")"
+    cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>org.safetychecker.freshclam</string>
+    <key>ProgramArguments</key>
+    <array><string>$CLAM/bin/freshclam</string></array>
+    <key>RunAtLoad</key><true/>
+    <key>StartInterval</key><integer>21600</integer>
+    <key>StandardOutPath</key><string>/Library/Logs/SafetyChecker-antivirus-update.log</string>
+    <key>StandardErrorPath</key><string>/Library/Logs/SafetyChecker-antivirus-update.log</string>
+</dict>
+</plist>
+EOF
+    chown root:wheel "$PLIST"
+    chmod 644 "$PLIST"
+    launchctl bootout system "$PLIST" 2>/dev/null || true
+    # RunAtLoad: the first virus list downloads right away, in the background
+    launchctl bootstrap system "$PLIST" || launchctl load -w "$PLIST"
+    echo "Automatic virus-list updates scheduled (every 6 hours)."
+fi
+
+# --- 3. Right-click menu for the logged-in user -------------------------------------
+USER_NAME="$(stat -f%Su /dev/console)"
+if [ -n "$USER_NAME" ] && [ "$USER_NAME" != "root" ] && [ -x "$APP/Contents/MacOS/Safety Checker" ]; then
+    sudo -u "$USER_NAME" -H "$APP/Contents/MacOS/Safety Checker" --install-menu || true
+fi
+
+echo "=== Done ==="
+exit 0

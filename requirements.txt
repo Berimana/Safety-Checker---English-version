@@ -1,0 +1,5 @@
+oletools>=0.60.2      # Office documents: macros, DDE, RTF objects (olevba, oleid, msodde, rtfobj)
+pdfid>=1.1.3          # Didier Stevens' pdfid, packaged as a library
+yara-python>=4.5.0    # malware pattern rules
+Pillow>=10.0          # pictures and their metadata
+Send2Trash>=1.8       # "Move to Trash" button
